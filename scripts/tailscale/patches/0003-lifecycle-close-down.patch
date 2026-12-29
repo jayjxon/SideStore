@@ -1,0 +1,225 @@
+diff --git a/swift/TailscaleKit/TailscaleNode.swift b/swift/TailscaleKit/TailscaleNode.swift
+index c1cc9a0..ec56cca 100644
+--- a/swift/TailscaleKit/TailscaleNode.swift
++++ b/swift/TailscaleKit/TailscaleNode.swift
+@@ -59,6 +59,9 @@ public actor TailscaleNode {
+     /// @See tailscale_start in Tailscale.h
+     ///
+     /// @throws TailscaleError on failure
++    private var isClosed = false
++    private var handlesUp = false
++
+     public init(config: Configuration, logger: LogSink?) throws {
+         self.logger = logger ?? BlackholeLogger()
+ 
+@@ -94,7 +97,7 @@ public actor TailscaleNode {
+ 
+     deinit {
+         if let tailscale {
+-            tailscale_close(tailscale)
++            _ = tailscale_close(tailscale)
+         }
+     }
+ 
+@@ -107,9 +110,11 @@ public actor TailscaleNode {
+         guard let tailscale else {
+             throw TailscaleError.badInterfaceHandle
+         }
++        if isClosed { return }
+ 
+         logger?.log("Closing Tailscale: \(tailscale)")
+         let res = tailscale_close(tailscale)
++        isClosed = true
+ 
+         guard res == 0 else {
+             throw TailscaleError.fromPosixErrCode(res, tailscale.getErrorMessage())
+@@ -126,15 +131,27 @@ public actor TailscaleNode {
+         guard let tailscale else {
+             throw TailscaleError.badInterfaceHandle
+         }
++        if isClosed {
++            throw TailscaleError.badInterfaceHandle
++        }
++        if handlesUp {
++            return
++        }
+ 
+         logger?.log("Bringing Tailscale up :\(tailscale)")
+-        // up() is locking pending successful login.  Run in a detached task so we
+-        // don't block the actor.
+-        let res = await Task.detached { tailscale_up(tailscale) }.value
++        // up() is locking pending successful login. Run in a detached task so we
++        // don't block the actor. Cancellation closes the handle, which cancels
++        // the Go Up context via tailscale_close.
++        let res = await withTaskCancellationHandler {
++            await Task.detached { tailscale_up(tailscale) }.value
++        } onCancel: {
++            _ = tailscale_close(tailscale)
++        }
+ 
+         guard res == 0 else {
+             throw TailscaleError.fromPosixErrCode(res, tailscale.getErrorMessage())
+         }
++        handlesUp = true
+         logger?.log("Brought Tailscale up:\(tailscale)")
+     }
+ 
+@@ -175,7 +192,8 @@ public actor TailscaleNode {
+         }
+         logger?.log("Taking Tailscale down :\(tailscale)")
+ 
+-        let res = tailscale_up(tailscale)
++        let res = tailscale_close(tailscale)
++        isClosed = true
+ 
+         guard res == 0 else {
+             throw TailscaleError.fromPosixErrCode(res, tailscale.getErrorMessage())
+@@ -240,6 +258,9 @@ public actor TailscaleNode {
+         guard let tailscale else {
+             throw TailscaleError.badInterfaceHandle
+         }
++        if isClosed {
++            throw TailscaleError.badInterfaceHandle
++        }
+ 
+         if let loopbackConfig = loopbackConfig {
+             return loopbackConfig
+diff --git a/tailscale.go b/tailscale.go
+index 316efdd..ecab63f 100644
+--- a/tailscale.go
++++ b/tailscale.go
+@@ -39,9 +39,49 @@ var servers struct {
+ }
+ 
+ type server struct {
+-	s       *tsnet.Server
+-	lastErr string
+-	started bool
++	s        *tsnet.Server
++	mu       sync.Mutex
++	lastErr  string
++	started  bool
++	upCancel context.CancelFunc
++}
++
++func (s *server) markStarted() {
++	s.mu.Lock()
++	s.started = true
++	s.mu.Unlock()
++}
++
++func (s *server) isStarted() bool {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.started
++}
++
++func (s *server) errorString() string {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.lastErr
++}
++
++func (s *server) setUpCancel(cancel context.CancelFunc) {
++	s.mu.Lock()
++	s.upCancel = cancel
++	s.mu.Unlock()
++}
++
++func (s *server) takeUpCancel() context.CancelFunc {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	cancel := s.upCancel
++	s.upCancel = nil
++	return cancel
++}
++
++func (s *server) clearUpCancel() {
++	s.mu.Lock()
++	s.upCancel = nil
++	s.mu.Unlock()
+ }
+ 
+ func getServer(sd C.int) *server {
+@@ -77,6 +117,8 @@ type conn struct {
+ }
+ 
+ func (s *server) recErr(err error) C.int {
++	s.mu.Lock()
++	defer s.mu.Unlock()
+ 	if err == nil {
+ 		s.lastErr = ""
+ 		return 0
+@@ -112,7 +154,7 @@ func TsnetStart(sd C.int) C.int {
+ 	}
+ 	err := s.s.Start()
+ 	if err == nil {
+-		s.started = true
++		s.markStarted()
+ 	}
+ 	return s.recErr(err)
+ }
+@@ -123,9 +165,15 @@ func TsnetUp(sd C.int) C.int {
+ 	if s == nil {
+ 		return C.EBADF
+ 	}
+-	_, err := s.s.Up(context.Background()) // cancellation is via TsnetClose
++	ctx, cancel := context.WithCancel(context.Background())
++	s.setUpCancel(cancel)
++	defer func() {
++		s.clearUpCancel()
++		cancel()
++	}()
++	_, err := s.s.Up(ctx)
+ 	if err == nil {
+-		s.started = true
++		s.markStarted()
+ 	}
+ 	return s.recErr(err)
+ }
+@@ -143,10 +191,14 @@ func TsnetClose(sd C.int) C.int {
+ 		return C.EBADF
+ 	}
+ 
+-	// TODO: cancel Up
+-	// TODO: close related listeners / conns.
+-	if !s.started {
+-		// Server was never started, nothing to close.
++	// Cancel an in-flight Up before closing the server so the Go call returns
++	// instead of keeping the Swift caller blocked indefinitely.
++	cancel := s.takeUpCancel()
++	if cancel != nil {
++		cancel()
++	}
++	if !s.isStarted() && cancel == nil {
++		// Server was never started and no Up call is pending.
+ 		return 0
+ 	}
+ 	if err := s.s.Close(); err != nil {
+@@ -204,7 +256,7 @@ func TsnetErrmsg(sd C.int, buf *C.char, buflen C.size_t) C.int {
+ 		out[0] = '\x00'
+ 		return C.EBADF
+ 	}
+-	n := copy(out, s.lastErr)
++	n := copy(out, s.errorString())
+ 	if n >= len(out) {
+ 		out[len(out)-1] = '\x00' // always NUL-terminate
+ 		return C.ERANGE
+@@ -224,7 +276,7 @@ func TsnetListen(sd C.int, network, addr *C.char, listenerOut *C.int) C.int {
+ 	if err != nil {
+ 		return s.recErr(err)
+ 	}
+-	s.started = true
++	s.markStarted()
+ 
+ 	// The tailscale_listener we return to C is one side of a socketpair(2).
+ 	// We do this so we can proactively call ln.Accept in a goroutine and
+@@ -451,7 +503,7 @@ func TsnetDial(sd C.int, network, addr *C.char, connOut *C.int) C.int {
+ 	if err != nil {
+ 		return s.recErr(err)
+ 	}
+-	s.started = true
++	s.markStarted()
+ 	if err := newConn(s, netConn, connOut); err != nil {
+ 		return s.recErr(err)
+ 	}

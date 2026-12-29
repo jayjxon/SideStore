@@ -1,0 +1,286 @@
+name: Experimental SideStore Tailscale IPA
+
+on:
+  push:
+    branches:
+      - feature/tailscale-transport
+      - feature/tailscale-cellular
+      - feature/embedded-tailscale-transport
+  pull_request:
+    branches:
+      - feature/tailscale-transport
+  workflow_dispatch:
+
+concurrency:
+  group: tailscale-experimental-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  focused-regression-test:
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.ref == 'feature/tailscale-cellular' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout pinned source and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Swift for Linux
+        uses: swift-actions/setup-swift@v2.4.0
+        with:
+          swift-version: '6.1.0'
+
+      - name: Test production FFI dispatcher on Linux
+        run: |
+          swift test \
+            --package-path Dependencies/minimuxer/GatewayFFIDispatcher
+
+      - name: Test Tailscale lifecycle and settings helpers on Linux
+        run: swift test --package-path Dependencies/TailscaleLifecycleSupport
+
+      - name: Test cellular retained-session readiness policy on Linux
+        run: bash scripts/ci/test-cellular-handoff-policy.sh
+
+      - name: Set up Rust for tunnel timeout tests
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test cancellation-safe Rust tunnel paths
+        working-directory: Dependencies/minimuxer/DeviceGateway/idevice-source
+        run: |
+          cargo test --locked -p jktcp --lib \
+            handle::connect_cancellation_tests:: -- --test-threads=1
+          cargo test --locked -p idevice --lib --no-default-features \
+            --features ring,remote_pairing,rsd \
+            remote_pairing::rp_pairing_file::tests:: -- --test-threads=1
+          cargo test --locked -p idevice-ffi --lib --no-default-features \
+            --features ring,full \
+            lockdown::tests:: -- --test-threads=1
+          cargo test --locked -p idevice-ffi --lib --no-default-features \
+            --features ring,full \
+            transport_tests::stalled_ -- --test-threads=1
+
+  build:
+    needs: focused-regression-test
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.ref == 'feature/tailscale-cellular' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: xcode-27
+    timeout-minutes: 180
+    steps:
+      - name: Checkout pinned source and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Verify the pinned Minimuxer checkout
+        run: |
+          expected="$(git rev-parse HEAD:Dependencies/minimuxer)"
+          actual="$(git -C Dependencies/minimuxer rev-parse HEAD)"
+          test "$actual" = "$expected"
+          printf 'Pinned Minimuxer: %s\n' "$actual"
+
+      - name: Verify the pinned idevice checkout
+        run: |
+          expected="$(git -C Dependencies/minimuxer rev-parse HEAD:DeviceGateway/idevice-source)"
+          actual="$(git -C Dependencies/minimuxer/DeviceGateway/idevice-source rev-parse HEAD)"
+          test "$actual" = "$expected"
+          printf 'Pinned idevice: %s\n' "$actual"
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1.6.0
+        with:
+          xcode-version: '27.2'
+
+      - name: Test atomic gateway snapshots on macOS
+        run: bash scripts/ci/test-gateway-snapshot-tests.sh
+
+      - name: Set up Go from pinned libtailscale module
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: Dependencies/libtailscale/go.mod
+          cache: true
+          cache-dependency-path: Dependencies/libtailscale/go.sum
+
+      - name: Set up Rust for physical iOS ARM64
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Install build tools
+        run: |
+          brew install just ldid xcbeautify cmake openssl@3
+          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig" >> "$GITHUB_ENV"
+          cargo install --locked bindgen-cli
+
+      - name: Initialize build timing report
+        run: |
+          {
+            printf '## Experimental IPA build timings\n\n'
+            printf '| Stage | Duration | Result |\n|---|---:|---|\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Test framework cache safety
+        run: python3 -B -m unittest scripts/ci/test_framework_cache.py
+
+      - name: Fingerprint exact framework inputs
+        id: framework_fingerprints
+        run: |
+          bash scripts/ci/timed-stage.sh \
+            "Fingerprint exact framework inputs" \
+            python3 scripts/ci/framework_cache.py fingerprint
+
+      - name: Restore iDevice framework cache
+        id: restore_idevice
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: build/experimental-framework-cache/idevice
+          key: ${{ steps.framework_fingerprints.outputs.idevice_key }}
+
+      - name: Verify and install cached iDevice framework
+        id: verify_idevice
+        env:
+          FRAMEWORK_CACHE_HIT: ${{ steps.restore_idevice.outputs.cache-hit }}
+        run: |
+          bash scripts/ci/timed-stage.sh \
+            "Verify iDevice framework cache" \
+            python3 scripts/ci/framework_cache.py verify idevice --cache-hit "$FRAMEWORK_CACHE_HIT"
+
+      - name: Restore TailscaleKit framework cache
+        id: restore_tailscale
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: build/experimental-framework-cache/tailscale
+          key: ${{ steps.framework_fingerprints.outputs.tailscale_key }}
+
+      - name: Verify and install cached TailscaleKit framework
+        id: verify_tailscale
+        env:
+          FRAMEWORK_CACHE_HIT: ${{ steps.restore_tailscale.outputs.cache-hit }}
+        run: |
+          bash scripts/ci/timed-stage.sh \
+            "Verify TailscaleKit framework cache" \
+            python3 scripts/ci/framework_cache.py verify tailscale --cache-hit "$FRAMEWORK_CACHE_HIT"
+
+
+      - name: Build iDevice iOS ARM64 framework
+        if: steps.verify_idevice.outputs.valid != 'true'
+        run: |
+          bash Dependencies/minimuxer/scripts/build-idevice-xcframework.sh --ios-device-only
+
+      - name: Stage and verify iDevice framework cache
+        if: steps.verify_idevice.outputs.valid != 'true'
+        run: |
+          bash scripts/ci/timed-stage.sh \
+            "Stage iDevice framework cache" \
+            python3 scripts/ci/framework_cache.py stage idevice
+
+      - name: Save iDevice framework cache
+        if: steps.verify_idevice.outputs.valid != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: build/experimental-framework-cache/idevice
+          key: ${{ steps.framework_fingerprints.outputs.idevice_key }}
+
+      - name: Build TailscaleKit iOS ARM64 framework
+        if: steps.verify_tailscale.outputs.valid != 'true'
+        run: |
+          bash scripts/tailscale/build-tailscalekit.sh --ios-device-only
+
+      - name: Stage and verify TailscaleKit framework cache
+        if: steps.verify_tailscale.outputs.valid != 'true'
+        run: |
+          bash scripts/ci/timed-stage.sh \
+            "Stage TailscaleKit framework cache" \
+            python3 scripts/ci/framework_cache.py stage tailscale
+
+      - name: Save TailscaleKit framework cache
+        if: steps.verify_tailscale.outputs.valid != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: build/experimental-framework-cache/tailscale
+          key: ${{ steps.framework_fingerprints.outputs.tailscale_key }}
+
+      - name: Build unsigned iLoader-compatible IPA
+        run: |
+          bash scripts/ci/timed-stage.sh \
+            "Build unsigned iLoader-compatible IPA" \
+            python3 scripts/ci/workflow.py build
+
+      - name: Verify the IPA has its matching SideStore dSYM
+        run: |
+          work_dir="$(mktemp -d)"
+          trap 'rm -rf "$work_dir"' EXIT
+          unzip -q SideStore.ipa -d "$work_dir/ipa"
+          unzip -q SideStore.dSYMs.zip -d "$work_dir/dsyms"
+          app_path="$(find "$work_dir/ipa/Payload" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          test -n "$app_path"
+          executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app_path/Info.plist")"
+          app_binary="$app_path/$executable"
+          dsym_name="$(basename "$app_path").dSYM"
+          dsym_binary="$(find "$work_dir/dsyms" -type f -path "*/$dsym_name/Contents/Resources/DWARF/$executable" -print -quit)"
+          test -s "$app_binary"
+          test -n "$dsym_binary"
+          app_uuids="$(xcrun dwarfdump --uuid "$app_binary" | awk '/^UUID: / {print $2, $3}' | sort)"
+          dsym_uuids="$(xcrun dwarfdump --uuid "$dsym_binary" | awk '/^UUID: / {print $2, $3}' | sort)"
+          test -n "$app_uuids"
+          test "$app_uuids" = "$dsym_uuids"
+          printf 'Verified matching SideStore UUID(s):\n%s\n' "$app_uuids"
+
+      - name: Preserve build logs for diagnosis
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SideStore-Tailscale-build-logs-${{ github.run_id }}
+          path: |
+            build/logs/build.log
+            build/experimental-framework-cache-inputs/*.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Record source commit and IPA checksum
+        env:
+          IDEVICE_CACHE_KEY: ${{ steps.framework_fingerprints.outputs.idevice_key }}
+          TAILSCALE_CACHE_KEY: ${{ steps.framework_fingerprints.outputs.tailscale_key }}
+          IDEVICE_CACHE_HIT: ${{ steps.restore_idevice.outputs.cache-hit }}
+          TAILSCALE_CACHE_HIT: ${{ steps.restore_tailscale.outputs.cache-hit }}
+          IDEVICE_CACHE_VALID: ${{ steps.verify_idevice.outputs.valid }}
+          TAILSCALE_CACHE_VALID: ${{ steps.verify_tailscale.outputs.valid }}
+        run: |
+          test -s SideStore.ipa
+          shasum -a 256 SideStore.ipa > SideStore.ipa.sha256
+          {
+            printf 'source_commit=%s\n' "$GITHUB_SHA"
+            printf 'source_ref=%s\n' "$GITHUB_REF"
+            printf 'minimuxer_commit=%s\n' "$(git -C Dependencies/minimuxer rev-parse HEAD)"
+            printf 'idevice_commit=%s\n' "$(git -C Dependencies/minimuxer/DeviceGateway/idevice-source rev-parse HEAD)"
+            printf 'ipa_sha256=%s\n' "$(awk '{print $1}' SideStore.ipa.sha256)"
+            printf 'idevice_cache_key=%s\n' "$IDEVICE_CACHE_KEY"
+            printf 'idevice_cache_hit=%s\n' "$IDEVICE_CACHE_HIT"
+            printf 'idevice_cache_valid=%s\n' "$IDEVICE_CACHE_VALID"
+            printf 'tailscale_cache_key=%s\n' "$TAILSCALE_CACHE_KEY"
+            printf 'tailscale_cache_hit=%s\n' "$TAILSCALE_CACHE_HIT"
+            printf 'tailscale_cache_valid=%s\n' "$TAILSCALE_CACHE_VALID"
+          } > build-artifact-metadata.txt
+          cat SideStore.ipa.sha256
+          cat build-artifact-metadata.txt
+
+      - name: Upload IPA, cache inputs, and build provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: SideStore-Tailscale-${{ github.sha }}
+          path: |
+            SideStore.ipa
+            SideStore.ipa.sha256
+            build-artifact-metadata.txt
+            SideStore.dSYMs.zip
+            build/experimental-framework-cache-inputs/*.json
+          if-no-files-found: error
+          retention-days: 30

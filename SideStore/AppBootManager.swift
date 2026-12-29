@@ -31,8 +31,29 @@ public final class AppBootManager {
     
 
     public nonisolated func startMinimuxer(pairingFile: String) async throws {
+        try await startMinimuxer(
+            pairingFile: pairingFile,
+            embeddedTransportAlreadyReady: false,
+            validatePairing: true
+        )
+    }
+
+    nonisolated func startMinimuxerForForegroundRecovery(pairingFile: String) async throws {
+        try await startMinimuxer(
+            pairingFile: pairingFile,
+            embeddedTransportAlreadyReady: true,
+            validatePairing: true
+        )
+    }
+
+    private nonisolated func startMinimuxer(
+        pairingFile: String,
+        embeddedTransportAlreadyReady: Bool,
+        validatePairing: Bool
+    ) async throws {
         debugLog("[AppBootManager] startMinimuxer() entered")
         defer { debugLog("[AppBootManager] startMinimuxer() exited") }
+        syncMinimuxerBackendFromUserDefaults()
         
         if UserDefaults.standard.enableEMPforWireguard {
             debugLog("[AppBootManager] Starting EMProxy before minimuxer...")
@@ -40,21 +61,40 @@ public final class AppBootManager {
         }
 
         let preferred = PairingFileManager.shared.preferredProtocol
+        #if os(iOS)
+        if ConnectionConfig.shared.useTailscaleTransport {
+            guard #available(iOS 17.0, *) else {
+                throw OperationError.notReachable(reason: "Embedded Tailscale requires iOS 17 or later.")
+            }
+            let activePairingProtocol = preferred ?? PairingFileManager.shared.persistedActiveProtocol
+            guard activePairingProtocol == .rppairing else {
+                throw OperationError.notReachable(reason: "Embedded Tailscale currently requires a Remote Pairing pairing file.")
+            }
+            // Install the runtime SOCKS route before minimuxer can start any device socket.
+            if !embeddedTransportAlreadyReady {
+                try await TailscaleNodeManager.shared.startIfConfigured()
+            }
+        }
+        #endif
+
         try await minimuxerStart(pairingFile, preferred: preferred)
         
-        // Validate the pairing by trying to fetch the UDID
-        do {
-            debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection starting...")
-            let deviceUDID = try await fetchUDID(forceLive: true)
-            debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection test SUCCEEDED. UDID: \(deviceUDID)")
-            self.needsPairingPrompt = false
-        } catch {
-            if case MinimuxerError.invalidPairing = error {
-                debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection test FAILED. \(error)")
-                self.needsPairingPrompt = true
-                throw error
-            } else {
-                debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection test FAILED but PAIRING FILE IS VALID. \(error)")
+        if validatePairing {
+            // Validate the pairing during normal boot and after a foreground
+            // restart so a stale transport cannot be reported as ready.
+            do {
+                debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection starting...")
+                let deviceUDID = try await fetchUDID(forceLive: true)
+                debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection test SUCCEEDED. UDID: \(deviceUDID)")
+                self.needsPairingPrompt = false
+            } catch {
+                if case MinimuxerError.invalidPairing = error {
+                    debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection test FAILED. \(error)")
+                    self.needsPairingPrompt = true
+                    throw error
+                } else {
+                    debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection test FAILED but PAIRING FILE IS VALID. \(error)")
+                }
             }
         }
     }

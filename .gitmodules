@@ -2,10 +2,13 @@
 
 [submodule "Dependencies/minimuxer"]
     path = Dependencies/minimuxer
-    url = https://github.com/SideStore/minimuxer
-    branch = develop
+    url = https://github.com/jayjxon/minimuxer.git
+    branch = feature/tailscale-cellular
 [submodule "Dependencies/SideSign"]
 	path = Dependencies/SideSign
 	url = https://github.com/SideStore/SideSign
 	branch = main
 
+[submodule "Dependencies/libtailscale"]
+	path = Dependencies/libtailscale
+	url = https://github.com/tailscale/libtailscale.git
