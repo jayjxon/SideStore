@@ -236,10 +236,9 @@ public func isMinimuxerReady() async -> Result<Bool, MinimuxerError> {
     #endif
     let withNetworkCheck = !ConnectionConfig.shared.useTailscaleTransport
         && !CellularRefreshManager.shared.isEnabled
-    let withDDIMountCheck = !ConnectionConfig.shared.useTailscaleTransport
     return await minimuxer.core.isReady(
         withNetworkCheck: withNetworkCheck,
-        withDDIMountCheck: withDDIMountCheck
+        withDDIMountCheck: false
     )
 }
 

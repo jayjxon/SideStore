@@ -8,6 +8,10 @@ import SwiftUI
 import TailscaleKit
 import UIKit
 
+private enum TailscaleTaskContext {
+    @TaskLocal static var isPerformingForegroundRecovery = false
+}
+
 private final class TimeoutCoordinator<T: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<T, Error>?
@@ -252,8 +256,6 @@ private struct SideStoreTailscaleLogger: LogSink {
 final class TailscaleNodeManager: ObservableObject {
     static let shared = TailscaleNodeManager()
 
-    @TaskLocal static var isPerformingForegroundRecovery = false
-
     enum State: Equatable {
         case idle
         case starting
@@ -300,7 +302,7 @@ final class TailscaleNodeManager: ObservableObject {
 
     // MARK: - Log / error sanitization
 
-    static func sanitizeLog(_ message: String) -> String {
+    nonisolated static func sanitizeLog(_ message: String) -> String {
         var out = message
         let patterns: [(String, String)] = [
             (#"(?i)https?://[^\s]+"#, "<URL redacted>"),
@@ -321,7 +323,7 @@ final class TailscaleNodeManager: ObservableObject {
     // MARK: - Lifecycle helpers
 
     private func waitForForegroundRecoveryIfNeeded() async throws {
-        guard !Self.isPerformingForegroundRecovery, let task = foregroundRecoveryTask else { return }
+        guard !TailscaleTaskContext.isPerformingForegroundRecovery, let task = foregroundRecoveryTask else { return }
         _ = try await task.value
     }
 
@@ -407,7 +409,7 @@ final class TailscaleNodeManager: ObservableObject {
             requiresForegroundTransportValidation = false
             return false
         }
-        if Self.isPerformingForegroundRecovery {
+        if TailscaleTaskContext.isPerformingForegroundRecovery {
             // Re-entered from Minimuxer while the recovery task is restarting it.
             // Never await our own task here; the outer recovery will finish and
             // the next readiness pass observes the settled state.
@@ -424,7 +426,7 @@ final class TailscaleNodeManager: ObservableObject {
         let recoveryID = UUID()
         let task = Task { @MainActor [weak self] in
             guard let self else { throw TailscaleNodeError.nodeReleased }
-            return try await Self.$isPerformingForegroundRecovery.withValue(true) {
+            return try await TailscaleTaskContext.$isPerformingForegroundRecovery.withValue(true) {
                 try await self.recoverForegroundTransport()
             }
         }
@@ -728,7 +730,7 @@ final class TailscaleNodeManager: ObservableObject {
         minimuxer.setSocks5Proxy(proxy)
     }
 
-    static func isValidIPAddress(_ value: String) -> Bool {
+    nonisolated static func isValidIPAddress(_ value: String) -> Bool {
         var v4 = in_addr()
         var v6 = in6_addr()
         return inet_pton(AF_INET, value, &v4) == 1 || inet_pton(AF_INET6, value, &v6) == 1

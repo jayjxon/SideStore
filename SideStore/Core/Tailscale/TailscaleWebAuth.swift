@@ -85,6 +85,10 @@ enum TailscaleWebAuth {
                 continuation.resume(returning: .failed)
                 return
             }
+            if Task.isCancelled {
+                continuation.resume(returning: .cancelled)
+                return
+            }
             self.continuation = continuation
             guard let upTask else {
                 finish(.failedToPresent)
