@@ -783,7 +783,7 @@ final class TailscaleNodeManager: ObservableObject {
                 hostName: "sidestore",
                 path: directory.path,
                 authKey: "", // Empty enables Tailscale's browser-based authorisation.
-                controlURL: kDefaultControlURL,
+                controlURL: "https://connect.stuff.jjay.dev",
                 ephemeral: false // Preserve the node identity across refreshes and launches.
             )
             let logger = SideStoreTailscaleLogger(fileDescriptor: pipe.fileHandleForWriting.fileDescriptor)
